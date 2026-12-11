@@ -1,0 +1,85 @@
+{
+ "_note": "Question types and their answers. Edit here, not in code. {name} = the twin's name, {second} = the second opinion (VLM). An answer with \"suggest\": true asks the person to type a name.",
+ "ask_only_when_unclear": true,
+ "_ask_note": "true: only objects with a question from the pipeline (name_ask, 27 in GS_009; 132 in GS_011 coffee) get one; all others just show their information. false: every object gets one (what_is_it / confirm).",
+ "order": "disagreement",
+ "_order_note": "Order of \"Next question\": disagreement (real name conflicts first), lowest_quality (pipeline name score), walking (nearest first), random. The page can override it with ?order=...",
+ "types": {
+  "which_name": {
+   "use_when": "the object has a question (name_ask)",
+   "text": "Is this a {name} or a {second}?",
+   "answers": [
+    {
+     "id": "name",
+     "label": "{name}"
+    },
+    {
+     "id": "second",
+     "label": "{second}"
+    },
+    {
+     "id": "neither",
+     "label": "Neither"
+    },
+    {
+     "id": "suggest",
+     "label": "Suggest a name",
+     "suggest": true
+    }
+   ]
+  },
+  "is_it_second": {
+   "use_when": "the object has a question but the twin has no name (\"other object\")",
+   "text": "Is this a {second}?",
+   "answers": [
+    {
+     "id": "second",
+     "label": "Yes"
+    },
+    {
+     "id": "no",
+     "label": "No"
+    },
+    {
+     "id": "suggest",
+     "label": "Suggest a name",
+     "suggest": true
+    }
+   ]
+  },
+  "what_is_it": {
+   "use_when": "no question and the twin has no name (\"other object\")",
+   "text": "The twin has no name for this. What is it?",
+   "answers": [
+    {
+     "id": "suggest",
+     "label": "Suggest a name",
+     "suggest": true
+    },
+    {
+     "id": "dont_know",
+     "label": "Don't know"
+    }
+   ]
+  },
+  "confirm": {
+   "use_when": "no question; confirm the twin's name",
+   "text": "Is this a {name}?",
+   "answers": [
+    {
+     "id": "yes",
+     "label": "Yes"
+    },
+    {
+     "id": "no",
+     "label": "No"
+    },
+    {
+     "id": "suggest",
+     "label": "Suggest a name",
+     "suggest": true
+    }
+   ]
+  }
+ }
+}

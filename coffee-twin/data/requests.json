@@ -1,0 +1,94 @@
+{
+ "_note": "Service requests for the coffee area (XR_006, 10 Dec 2026; same jobs as XR_004/XR_005). Made up for the demo; object = GS_017 / SEG_004 object id. Jobs go only on objects the twin is sure of (no open question, high pipeline score, VLM agrees). expects = names the job fits; if the object is unclear, or a person names it something else, the job is on hold and not offered.",
+ "requests": [
+  {
+   "id": "r1",
+   "title": "Descale the coffee machine",
+   "object": "obj_144",
+   "expects": [
+    "coffee machine",
+    "coffee maker"
+   ],
+   "priority": "normal",
+   "steps": [
+    "Empty the drip tray and the water tank.",
+    "Run the descaling programme.",
+    "Rinse twice with clean water."
+   ]
+  },
+  {
+   "id": "r2",
+   "title": "Fridge: temperature alarm",
+   "object": "obj_95",
+   "expects": [
+    "refrigerator",
+    "fridge"
+   ],
+   "priority": "high",
+   "steps": [
+    "Check that the door closes fully.",
+    "Read the inside temperature (should be 3-5 °C).",
+    "Clean the vent at the back if it is blocked."
+   ]
+  },
+  {
+   "id": "r3",
+   "title": "Microwave: does not heat",
+   "object": "obj_105",
+   "expects": [
+    "microwave"
+   ],
+   "priority": "normal",
+   "steps": [
+    "Check the plug and the fuse.",
+    "Heat a cup of water for 1 minute.",
+    "If still cold, tag it out of use and report."
+   ]
+  },
+  {
+   "id": "r4",
+   "title": "Sink: dripping tap",
+   "object": "obj_253",
+   "expects": [
+    "sink"
+   ],
+   "priority": "low",
+   "steps": [
+    "Close the water under the sink.",
+    "Replace the tap washer.",
+    "Open the water and check for drips."
+   ]
+  },
+  {
+   "id": "r5",
+   "title": "Refill the paper dispenser",
+   "object": "obj_42",
+   "expects": [
+    "paper dispenser",
+    "tissue dispenser",
+    "paper towel dispenser"
+   ],
+   "priority": "normal",
+   "steps": [
+    "Open the cover.",
+    "Put in a new pack.",
+    "Close and pull one sheet to test."
+   ]
+  },
+  {
+   "id": "r6",
+   "title": "Empty the recycling bin",
+   "object": "obj_218",
+   "expects": [
+    "trash bin",
+    "trash can"
+   ],
+   "priority": "low",
+   "steps": [
+    "Take out the full bag.",
+    "Put in a new bag.",
+    "Take the bag to the recycling room."
+   ]
+  }
+ ]
+}

@@ -1,0 +1,644 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Coffee twin</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<meta name="theme-color" content="#202228">
+<style>
+  body { margin:0; background:#111; color:#eee; font:15px/1.4 system-ui, sans-serif; overflow:hidden; }
+  #info { position:absolute; bottom:8px; left:8px; max-width:330px; font-size:12px; background:#000a; padding:8px 12px; border-radius:8px; }
+  #info b { color:#f2c418; }
+  #status { color:#9ad; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "./vendor/three/build/three.module.js",
+  "three/addons/": "./vendor/three/addons/"
+} }
+</script>
+</head>
+<body>
+<div id="info">
+  <b>XR_007</b>: service requests and object information from the twin. Works offline; logs stay on this device until synced.<br>
+  Pick a request: the twin takes you to the object and shows the steps. Point at any object (trigger / click) to see what the twin knows.<br>
+  VR: left stick moves, right stick turns, grip button = menu. Desktop: drag to look, wheel to zoom, M = menu.<br>
+  <span id="status">loading ...</span><br>
+  <span id="fps" style="color:#8c8"></span>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';   // XR_006: the room is a textured mesh, not a splat
+import { loadTwin, syncLogs, unsynced, exportLogs, deviceId } from './twin.js';   // XR_007: the twin runs in the page
+// XR_007 (11 Dec): offline app. Everything is cached by sw.js on first load; the PC is only needed to sync logs.
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').then(r => console.log('sw', r.scope), e => console.log('sw failed', e));
+// logs go to the PC: the same server when the app comes from sync_service.py, else the PC over USB (adb reverse tcp:8792 tcp:8792)
+const SYNC_URL = new URLSearchParams(location.search).get('sync') ||
+  (/^(localhost|127\.0\.0\.1)$/.test(location.hostname) || /^192\.168\.|^10\./.test(location.hostname)
+    ? new URL('api/sync', location.href).href : 'http://localhost:8792/api/sync');
+
+const params = new URLSearchParams(location.search);
+const WHO = params.get('who') || 'unknown';
+const WHERE = params.get('where') || 'remote';
+const STUDY = params.get('mode') === 'study';
+// size settings (6 Dec): job area mode by default; ?full=1 loads the whole 410k splat as before
+const FULL = params.get('full') === '1';
+const LOD = params.get('lod') === '1';           // Spark level of detail on the whole kept set (1.41 M), drawn within a budget
+const BUDGET = +(params.get('budget') || 190000);
+const AREA_R = +(params.get('r') || 3.5), AREA_N = +(params.get('n') || 150000);
+const PIX = +(params.get('pr') || 1), XR_SCALE = +(params.get('xrs') || 0.8);
+const STD = +(params.get('std') || Math.sqrt(5)), MAXPX = +(params.get('maxpx') || 256);    // question tools for experiments (Next question, list, orders)
+const statusEl = document.getElementById('status');
+const say = t => { statusEl.textContent = t; };
+
+// ---------------------------------------------------------------- renderer, rig, world
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setPixelRatio(Math.min(devicePixelRatio, PIX));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setFramebufferScaleFactor(XR_SCALE);   // quick win: a bit lower VR resolution
+renderer.xr.setFoveation(1);                       // quick win: sharp centre, coarser edges
+document.body.appendChild(renderer.domElement);
+// Quest (10 Dec): with WebXR layers, the frame texture is valid only inside the XR frame, but the splat renderer also draws outside it
+// ("framebufferTexture2D ... invalidated object"). The headset then hides the session and stops sending the trigger. Ask for no layers (?layers=1 keeps them).
+if (navigator.xr && params.get('layers') !== '1') {
+  const rs = navigator.xr.requestSession.bind(navigator.xr);
+  navigator.xr.requestSession = (m, init = {}) => rs(m, { ...init, optionalFeatures: (init.optionalFeatures || []).filter(f => f !== 'layers') });
+}
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x202228);
+const rig = new THREE.Group();               // moves the person (VR locomotion)
+scene.add(rig);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 200);
+camera.position.set(0, 1.6, 0);
+rig.add(camera);
+const controls = new OrbitControls(camera, renderer.domElement);
+
+// the twin is in the laser frame (z up); turn it to three.js (y up) and put the start point at the origin
+const world = new THREE.Group();
+world.rotation.x = -Math.PI / 2;
+scene.add(world);
+
+const twin = await loadTwin('data/');
+const data = twin.objects();
+const [sx, sy] = data.start_xy;
+world.position.set(-sx, -data.floor_z, sy);
+const toScene = v => world.localToWorld(new THREE.Vector3(...v));
+const sess = twin.newSession({ who: WHO, where: WHERE, order: params.get('order') });
+const SESSION = sess.session, ORDER = sess.order, T0 = performance.now();
+const sessionDone = new Set();               // objects answered (or skipped) in this session
+const dismissed = new Set();                 // "not now" in this session
+let requests = twin.requests(SESSION);
+let activeReq = null, reqStart = 0, prevMode = 'question';
+
+say('loading room mesh ...');
+const T_LOAD = performance.now();
+// XR_006: textured mesh from the laser scan with the photos baked in (bake.py), one unlit primitive per texture page
+let roomTris = 0;
+const baseSplat = await new Promise((res, rej) => new GLTFLoader().load('data/room.glb', g => res(g.scene), undefined, rej));
+baseSplat.traverse(m => { if (m.isMesh) { roomTris += m.geometry.index.count / 3; m.material.side = THREE.DoubleSide; } });
+world.add(baseSplat);
+Promise.resolve().then(() => { window.xr001 = window.xr001 || {}; window.xr001.loadSeconds = Math.round((performance.now() - T_LOAD) / 100) / 10;
+  say(`Room ready in ${window.xr001.loadSeconds} s.`); });
+
+// ---------------------------------------------------------------- job area: full detail only around where the work is
+let area = null, areaAt = null;
+function loadArea(o) {
+  return;   // XR_006: the whole mesh is loaded at once, no job areas
+  if (FULL || LOD || !o) return;
+  const [x, y] = o.centroid;
+  if (areaAt && Math.hypot(x - areaAt[0], y - areaAt[1]) < 1.0) return;    // already there
+  if (area) { world.remove(area); if (area.dispose) area.dispose(); }
+  areaAt = [x, y];
+  area = new SplatMesh({ url: `data/area/${x.toFixed(2)}_${y.toFixed(2)}_${AREA_R}_${AREA_N}.ply` });
+  world.add(area);
+}
+
+// ---------------------------------------------------------------- objects: boxes for open questions, one box for the selection
+const COL = { ask: 0xf2c418, done: 0x3cc45a, sel: 0x2f9bff, rel: 0xc061ff };
+const byLabel = {}, markers = {};
+function boxLines(o, color) {
+  const a = new THREE.Vector3(...o.bbox_min), b = new THREE.Vector3(...o.bbox_max);
+  const size = b.clone().sub(a).max(new THREE.Vector3(0.1, 0.1, 0.1));
+  const l = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(size.x, size.y, size.z)),
+                                   new THREE.LineBasicMaterial({ color }));
+  l.position.copy(a.add(b).multiplyScalar(0.5));
+  return l;
+}
+for (const o of data.objects) {
+  byLabel[o.label_id] = o;
+  if (o.question && STUDY) { markers[o.id] = boxLines(o, COL.ask); world.add(markers[o.id]); }
+}
+let selBox = null;
+const focus = data.objects.find(o => o.id === (params.get('focus') || (data.focus || data.objects[0].id))) || data.objects[0];
+controls.target.copy(toScene(focus.centroid));
+loadArea(focus);
+camera.position.copy(controls.target).add(new THREE.Vector3(0, 1.2, 3));
+controls.update();
+const nAsk = data.objects.filter(o => o.question).length;
+say(STUDY ? `Study mode: ${nAsk} questions (yellow), order ${ORDER}. Session ${SESSION}.`
+          : `${requests.length} service requests, ${data.objects.length} objects. Who: ${WHO}, where: ${WHERE}.`);
+
+// ---------------------------------------------------------------- panel (3D, works in VR and on desktop)
+function textCanvas(lines, w, h, bgc, fg = '#fff', px = 40) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d');
+  g.fillStyle = bgc; g.fillRect(0, 0, w, h);
+  g.fillStyle = fg; g.textBaseline = 'middle';
+  lines.forEach((t, i) => {
+    g.font = `${i === 0 ? 'bold ' : ''}${px}px system-ui, sans-serif`;
+    g.fillStyle = t.startsWith('By the way') ? '#f2c418' : fg;
+    g.fillText(t, 24, h / (lines.length + 1) * (i + 1), w - 48);
+  });
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+const panel = new THREE.Group();
+panel.visible = false;
+scene.add(panel);
+let buttons = [];
+let current = null;          // selected object
+let mode = 'question';       // or 'suggest'
+
+function clearPanel() { while (panel.children.length) panel.remove(panel.children[0]); buttons = []; }
+
+function addPlane(tex, w, h, y, data) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false }));
+  m.renderOrder = 1000; m.position.y = y; m.userData = data || {};
+  panel.add(m);
+  if (data) buttons.push(m);
+  return m;
+}
+
+const short = (t, n = 30) => !t ? '-' : t.length > n ? t.slice(0, n - 1) + '…' : t;
+const byId = Object.fromEntries(data.objects.map(o => [o.id, o]));
+// the name to show: what a person confirmed, else the twin's own
+const nameOf = o => (o.last_answer && o.last_answer.name && o.last_answer.answer !== 'skip') ? o.last_answer.name : o.name;
+const answeredEver = o => !!(o.last_answer && o.last_answer.answer !== 'skip');
+// ask in passing only if nobody has answered yet (study mode: not yet in this session), and not after "not now"
+const pendingQ = o => !!(o && o.question && !sessionDone.has(o.id) && !dismissed.has(o.id) && (STUDY || !answeredEver(o)));
+// service jobs only go on objects the twin is sure of (same rule as job_hold() in twin_service.py)
+const personName = o => (o.last_answer && o.last_answer.name && o.last_answer.answer !== 'skip') ? o.last_answer.name : null;
+function jobHold(r) {
+  const o = byId[r.object];
+  if (!o) return 'object not in the twin';
+  if (o.question && !personName(o)) return `the twin is not sure this is a ${r.expects[0]}`;
+  const n = nameOf(o);
+  if (r.expects && !r.expects.includes(n)) return `${personName(o) ? 'a person' : 'the twin'} says this is a ${n}`;
+  return null;
+}
+const byTheWay = o => `By the way, the twin is not sure: ${o.question.text}`;
+function relSummary(o) {
+  const rl = relationList(o).filter(r => !r.text.includes('adjacent')).slice(0, 3).map(r => r.text.replace(/ \((obj|struct|frag)_\d+\)/g, ''));
+  return rl.length ? rl.join('; ') : `${o.relations.length} relations (Show relations)`;
+}
+function infoLines(o) {
+  const la = o.last_answer;
+  if (!STUDY)
+    return [`${nameOf(o)} (${o.id})`, `${o.kind === 'plane' ? 'building part · ' : ''}${o.size || ''}`,
+            'the twin\'s top 3: ' + (o.candidates || []).join(', '), relSummary(o),
+            ...(la && la.answer !== 'skip' ? [`confirmed by ${la.who} (the scan said: ${o.name})`] : [])];
+  const lines = [o.question ? o.question.text : `${o.name} (${o.id})`,
+          `${o.question ? o.id + ' · twin: ' + o.name + ' · ' : ''}${o.kind === 'plane' ? 'plane · ' : ''}${o.size || ''}`,
+          'top 3: ' + (o.candidates || []).join(', '),
+          `second opinion (VLM): ${short(o.second_opinion, 45)}`,
+          `SAM/CLIP: ${o.sam_clip_name || '-'} (${o.agreement || '-'}) · ${o.relations.length} relations` + (o.no_answer ? ` · no name: ${o.no_answer}` : '')];
+  if (o.question) lines.push(la ? `last answer: ${la.answer}${la.name ? ' (' + la.name + ')' : ''} by ${la.who}` : 'not answered yet');
+  return lines;
+}
+
+// relations: "adjacent obj_11" = this is adjacent to obj_11; "inv:hangs_from obj_3" = obj_3 hangs from this
+const VERB = { adjacent: 'adjacent to', next_to: 'next to', hangs_from: 'hangs from', near_wall: 'near',
+               mounted_on: 'mounted on', on_top_of: 'on top of', supports: 'supports' };
+const SKIP = new Set(['inv:on_top_of', 'inv:supports']);      // the same edges as supports / on_top_of
+function relationList(o) {
+  return o.relations.map(r => r.split(' ')).filter(([k]) => !SKIP.has(k)).map(([k, t]) => {
+    const inv = k.startsWith('inv:'), v = VERB[k.replace('inv:', '')] || k, other = byId[t];
+    const nm = other ? `${other.name} (${t})` : t;
+    return { target: t, text: inv ? `${nm} ${v} this` : `this ${v} ${nm}` };
+  });
+}
+let relGroup = null;
+function showRelations(o) {
+  hideRelations();
+  relGroup = new THREE.Group();
+  const c = new THREE.Vector3(...o.centroid);
+  for (const r of relationList(o)) {
+    const t = byId[r.target]; if (!t) continue;
+    relGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([c, new THREE.Vector3(...t.centroid)]),
+                                new THREE.LineBasicMaterial({ color: COL.rel, depthTest: false })));
+    if (t.kind !== 'plane') relGroup.add(boxLines(t, COL.rel));
+  }
+  relGroup.traverse(m => { m.renderOrder = 900; if (m.material) m.material.depthTest = false; });
+  world.add(relGroup);
+}
+function hideRelations() { if (relGroup) { world.remove(relGroup); relGroup = null; } }
+
+let listPage = 0, openList = [], guided = false, shownAt = 0;
+const mmss = () => { const t = Math.round((performance.now() - T0) / 1000); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
+
+function showPanel(o) {
+  clearPanel();
+  let head, opts, px = 34, h = 460;
+  const relBtn = { id: 'relations', label: 'Show relations' }, menu = { id: 'menu', label: 'Menu' };
+  if (mode === 'home' && !STUDY) {
+    const open = requests.filter(r => !r.done && !jobHold(r)).length, held = requests.filter(r => !r.done && jobHold(r)).length;
+    head = ['Service requests', `${open} open · ${held ? held + ' on hold · ' : ''}${requests.length - open - held} done · or point at any object for information`];
+    px = 40; h = 220;
+    opts = [...requests.map(r => ({ id: 'request', target: r.id, wide: true,
+              label: `${r.done ? '✓ ' : jobHold(r) ? 'on hold: ' : ''}${r.title} · ${byId[r.object] ? nameOf(byId[r.object]) : r.object}${r.priority === 'high' ? ' · HIGH' : ''}` })),
+            { id: 'sync', label: `Sync logs (${unsynced()})` }, { id: 'hide', label: 'Hide menu' }];
+  } else if (mode === 'request') {
+    const r = activeReq;
+    head = [`${r.title}${r.done ? ' (done)' : ''}`, `${nameOf(o)} (${o.id}) · ${o.size || ''}`,
+            ...r.steps.map((t, i) => `${i + 1}. ${t}`), relSummary(o)];
+    px = 34; h = Math.max(300, 60 * (head.length + 1));     // no questions here: the job is on a sure object
+    opts = [...(r.done ? [] : [{ id: 'done', label: 'Job done' }]), relBtn, { id: 'menu', label: 'Requests' }];
+  } else if (mode === 'home') {
+    const total = data.objects.filter(x => x.question).length;
+    head = [`The twin has ${total - sessionDone.size} open questions`,
+            `order: ${ORDER} · answered ${sessionDone.size} of ${total} · time ${mmss()}`,
+            'Next question: the twin picks one and takes you there.',
+            'Or point at any object to see what the twin knows.'];
+    px = 36; h = 330;
+    opts = [{ id: 'next', label: 'Next question' }, { id: 'list', label: 'Question list' }, { id: 'hide', label: 'Hide menu' }];
+  } else if (mode === 'list') {
+    const page = openList.slice(listPage * 6, listPage * 6 + 6);
+    head = [`Open questions in ${ORDER} order: ${openList.length}`,
+            `page ${listPage + 1} of ${Math.max(1, Math.ceil(openList.length / 6))} · pick one to go there`];
+    px = 40; h = 220;
+    opts = [...page.map(id => ({ id: 'goto', target: id, wide: true, label: `${byId[id].question.text}  (${id})` })),
+            ...(openList.length > (listPage + 1) * 6 ? [{ id: 'more', label: 'More' }] : []), { id: 'menu', label: 'Back' }];
+  } else if (mode === 'suggest') {
+    head = ['Which name fits?', `(${o.id})`]; px = 52; h = 300;
+    opts = [...(o.candidates || []).map(c => c.replace(/ [0-9.]+$/, '')).map(n => ({ id: 'suggest', label: n, name: n })),
+            { id: 'back', label: 'Back' }];
+  } else if (mode === 'relations') {
+    const rl = relationList(o);
+    head = [`Relations of ${o.name} (${o.id}): ${rl.length}`, ...rl.slice(0, 9).map(r => r.text)];
+    if (rl.length > 9) head.push(`… and ${rl.length - 9} more (purple lines)`);
+    if (!rl.length) head.push('none in the scene graph');
+    px = 30; h = Math.max(300, 46 * (head.length + 1));
+    opts = [{ id: 'back', label: 'Back' }, menu];
+  } else if (!STUDY) {
+    head = infoLines(o);
+    const held = requests.filter(r => r.object === o.id && !r.done && jobHold(r));
+    held.forEach(r => head.push(`Job on hold: ${r.title} (${jobHold(r)})`));
+    if (pendingQ(o)) head.push(byTheWay(o));
+    h = Math.max(300, 60 * (head.length + 1));
+    opts = [...(pendingQ(o) ? [...o.question.answers, { id: 'notnow', label: 'Not now' }].map(a => ({ ...a, q: true })) : []), relBtn,
+            { id: 'menu', label: 'Close' }];
+  } else {
+    head = infoLines(o);
+    opts = o.question ? [...o.question.answers, relBtn, ...(guided ? [{ id: 'skip', label: 'Skip' }] : []), menu]
+                      : [relBtn, { id: 'menu', label: 'Close' }];
+  }
+  const hm = 0.8 * h / 1024;
+  addPlane(textCanvas(head, 1024, h, '#000000cc', '#fff', px), 0.8, hm, 0.06 + hm / 2);
+  let row = 0, col = 0;
+  opts.forEach((a, i) => {
+    if (a.wide && col) { row++; col = 0; }
+    const btn = addPlane(textCanvas([a.label], a.wide ? 1024 : 512, 110, a.q ? '#5c4b12' : '#2f343c', '#fff', a.wide ? 36 : 48),
+                         a.wide ? 0.8 : 0.39, 0.084, 0, { answer: a, i });
+    btn.position.set(a.wide ? 0 : (col ? 0.205 : -0.205), -row * 0.1, 0.001);
+    if (a.wide || col) { row++; col = 0; } else col = 1;
+  });
+  if (mode === 'relations') showRelations(o); else hideRelations();
+  panelSide = !!o;
+  placePanel();
+  panel.visible = true;
+}
+
+// VR: the panel is placed once in the room, 0.9 m in front of the eyes (a head-locked panel is uncomfortable).
+// Desktop: it follows the view every frame, like a screen overlay, so it stays readable while you look around.
+let panelSide = false;                     // beside the object (left), so the object and its lines stay visible
+// VR head in the room, from the rig and the user camera (three sets its local pose to the headset pose each frame).
+// Not renderer.xr.getCamera(): that one keeps the pose of the last frame, so right after goTo() moves the rig
+// it still points where you stood before; the panel then landed behind you (11 Dec, Quest).
+function headPose() {
+  rig.updateMatrix();
+  const eye = camera.position.clone().applyMatrix4(rig.matrix);
+  const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(rig.quaternion.clone().multiply(camera.quaternion));
+  dir.y = 0; if (dir.lengthSq() < 1e-6) dir.set(0, 0, -1); dir.normalize();
+  return { eye, dir };
+}
+function placePanel() {
+  if (renderer.xr.isPresenting) {
+    const { eye, dir } = headPose();
+    panel.position.copy(eye).addScaledVector(dir, 0.9); panel.position.y = eye.y - 0.3;
+    if (panelSide) panel.position.add(new THREE.Vector3(dir.z, 0, -dir.x).multiplyScalar(0.55));
+    panel.lookAt(eye.x, panel.position.y, eye.z);
+  } else {
+    camera.updateMatrixWorld();
+    panel.position.set(panelSide ? -0.45 : 0, -0.12, -1.2).applyMatrix4(camera.matrixWorld);
+    panel.quaternion.copy(camera.getWorldQuaternion(new THREE.Quaternion()));
+  }
+}
+
+// ---------------------------------------------------------------- the twin leads: next question, list, go to an object
+function showHome() { deselect(); activeReq = null; mode = 'home'; showPanel(null); }
+
+function logService(r, event) {
+  return Promise.resolve(twin.logService({ session: SESSION, request: r.id, object: r.object, event, who: WHO, where: WHERE,
+                           device: renderer.xr.isPresenting ? 'headset' : 'desktop',
+                           seconds: Math.round((performance.now() - reqStart) / 100) / 10 }));
+}
+
+function openRequest(r) {
+  const o = byId[r.object];
+  if (jobHold(r)) {                            // not a sure object: show what the twin knows (and its question) instead of the job
+    activeReq = null; loadArea(o); goTo(o);
+    say(`On hold: ${r.title}: ${jobHold(r)}`);
+    return select(o);
+  }
+  loadArea(o);
+  activeReq = r; reqStart = performance.now();
+  goTo(o);
+  current = o; mode = 'request'; shownAt = performance.now();
+  if (selBox) world.remove(selBox);
+  selBox = boxLines(o, COL.sel); world.add(selBox);
+  showPanel(o);
+  logService(r, 'open');
+  say(`${r.title}: ${o.name} (${o.id})`);
+}
+
+async function finishRequest() {
+  const r = activeReq;
+  await logService(r, 'done');
+  r.done = true;
+  const t = Math.round((performance.now() - reqStart) / 1000);
+  showHome();
+  say(`Done: ${r.title} (${t} s).`);
+}
+
+async function fetchOpen() {
+  const head = new THREE.Vector3();
+  if (renderer.xr.isPresenting) head.copy(headPose().eye); else camera.getWorldPosition(head);
+  const p = world.worldToLocal(head);
+  return twin.next(SESSION, ORDER, [p.x, p.y, p.z]);
+}
+
+async function nextQuestion() {
+  const r = await fetchOpen();
+  if (!r.next) { showHome(); say(`All ${r.total} questions answered, time ${mmss()}.`); return; }
+  goTo(byId[r.next]);
+  select(byId[r.next], true);
+}
+
+async function showList() {
+  const r = await fetchOpen();
+  openList = r.list; listPage = 0; deselect(); mode = 'list'; showPanel(null);
+}
+
+function goTo(o) {                         // stand back from the object (more for big ones), on the room-centre side, facing it
+  const c = toScene(o.centroid);
+  const away = toScene([...data.start_xy, data.floor_z]).sub(c); away.y = 0;
+  if (away.length() < 0.01) away.set(0, 0, 1);
+  away.normalize();
+  const big = Math.max(...o.bbox_max.map((v, i) => v - o.bbox_min[i]));
+  const dist = Math.max(1.4, 1.5 * big);
+  const stand = c.clone().addScaledVector(away, dist);
+  if (!renderer.xr.isPresenting) {
+    controls.target.copy(c);
+    camera.position.set(stand.x, c.y + 0.35 * dist, stand.z);
+    controls.update();
+  } else {
+    const { dir } = headPose();
+    const want = c.clone().sub(stand);
+    rig.rotation.y += Math.atan2(want.x, want.z) - Math.atan2(dir.x, dir.z);
+    const { eye } = headPose();
+    rig.position.x += stand.x - eye.x; rig.position.z += stand.z - eye.z;
+    rig.updateMatrixWorld(true);
+    console.log('goTo', o.id, 'facing check (deg, ~0 is right):',
+      Math.round(THREE.MathUtils.radToDeg(headPose().dir.angleTo(want.clone().setY(0).normalize()))));
+  }
+}
+
+function select(o, isGuided = false) {
+  loadArea(o);
+  current = o; guided = isGuided; shownAt = performance.now();
+  mode = activeReq && activeReq.object === o.id ? 'request' : 'question';
+  if (selBox) world.remove(selBox);
+  selBox = boxLines(o, COL.sel); world.add(selBox);
+  showPanel(o);
+  say(STUDY && o.question ? `${o.id} (${o.name}): ${o.question.text}` : `${o.id}: ${o.name}`);
+}
+
+function deselect() {
+  current = null; guided = false; panel.visible = false; hideRelations();
+  if (selBox) { world.remove(selBox); selBox = null; }
+}
+
+async function answer(a) {
+  if (a.id === 'close' || a.id === 'menu') return showHome();
+  if (a.id === 'hide') { panel.visible = false; return; }
+  if (a.id === 'sync') {                       // send the logs on this device to the PC (sync_service.py)
+    say('Syncing logs ...');
+    const r = await syncLogs(SYNC_URL);
+    say(r.ok ? (r.sent ? `Synced ${r.sent} records to the PC.` : 'Nothing new to sync.') : `Not synced (${r.error}); the logs stay on this device.`);
+    return showPanel(null);
+  }
+  if (a.id === 'next') return nextQuestion();
+  if (a.id === 'list') return showList();
+  if (a.id === 'more') { listPage++; return showPanel(null); }
+  if (a.id === 'goto') { goTo(byId[a.target]); return select(byId[a.target], true); }
+  if (a.id === 'request') return openRequest(requests.find(r => r.id === a.target));
+  if (a.id === 'done') return finishRequest();
+  const o = current;
+  if (a.id === 'notnow') { dismissed.add(o.id); return showPanel(o); }
+  if (a.id === 'back') { mode = prevMode; return showPanel(o); }
+  if (a.id === 'relations') { prevMode = mode; mode = 'relations'; return showPanel(o); }
+  if (a.suggest && !a.name) {
+    if (!renderer.xr.isPresenting) {           // desktop: type a name
+      const n = prompt('Suggest a name for ' + o.id, o.second_opinion || '');
+      if (!n) return;
+      a = { ...a, name: n };
+    } else { prevMode = mode; mode = 'suggest'; return showPanel(o); }
+  }
+  const body = { object: o.id, type: o.question.type, question: o.question.text, answer: a.id,
+                 name: a.name || (a.id === 'name' || a.id === 'yes' ? o.name : a.id === 'second' ? o.second_opinion : null),
+                 who: WHO, where: WHERE, device: renderer.xr.isPresenting ? 'headset' : 'desktop',
+                 session: SESSION, order: STUDY ? ORDER : null, guided,
+                 context: activeReq ? activeReq.id : STUDY ? 'study' : 'browse',
+                 seconds: Math.round((performance.now() - shownAt) / 100) / 10 };
+  const r = twin.answer(body);
+  if (r.ok) {
+    if (a.id !== 'skip') o.last_answer = r.saved;
+    sessionDone.add(o.id);
+    if (markers[o.id]) markers[o.id].material.color.set(a.id === 'skip' ? 0x888888 : COL.done);
+    say(`Saved: ${o.id} → ${body.answer}${body.name ? ' (' + body.name + ')' : ''} in ${body.seconds} s.`);
+    if (guided) return nextQuestion();
+    if (!STUDY) {                              // back to what the person was doing, without the question
+      if (mode === 'suggest') mode = prevMode;
+      say(`Thanks, saved: ${o.id} is ${body.name || body.answer}.`);
+      return showPanel(o);
+    }
+    showHome();
+  } else say('Not saved: ' + (r.error || 'error'));
+}
+
+// ---------------------------------------------------------------- picking: panel buttons here, objects by the twin service
+const ray = new THREE.Raycaster();
+async function pickObject(origin, direction) {
+  const o = world.worldToLocal(origin.clone());
+  const d = world.worldToLocal(origin.clone().add(direction)).sub(o);
+  const f = v => [v.x, v.y, v.z].map(x => x.toFixed(4)).join(',');
+  const r = twin.pick([o.x, o.y, o.z], [d.x, d.y, d.z]) || { label_id: null };
+  if (r.label_id != null && byLabel[r.label_id]) select(byLabel[r.label_id]);
+  else { showHome(); say(r.dist ? `No object there (room surface, ${r.dist.toFixed(1)} m).` : 'Nothing hit.'); }
+}
+function hit(origin, direction, hand) {
+  ray.set(origin, direction);
+  if (panel.visible) {
+    const b = ray.intersectObjects(buttons, false)[0];
+    // VR (10 Dec): the trigger press jerks the ray, so use the button it was on a moment ago
+    const recent = hand && hover[hand] && performance.now() - hover[hand].t < 400 ? hover[hand].m : null;
+    const m = b ? b.object : recent;
+    console.log('hit', 'buttons', buttons.length, 'button hit', !!b, 'recent', !!recent);
+    if (m && buttons.includes(m)) return () => answer(m.userData.answer);
+    if (ray.intersectObjects(panel.children, false).length) return null;   // on the panel but not a button: do nothing
+  }
+  return () => pickObject(origin, direction);
+}
+// VR hover: the button under each controller ray lights up, and the ray stops at the panel
+const hover = {};
+const HOVER_TINT = new THREE.Color(0x8fc8ff);
+function updateHover() {
+  for (const m of buttons) m.material.color.setRGB(1, 1, 1);
+  if (!renderer.xr.isPresenting || !panel.visible) return;
+  for (let i = 0; i < 2; i++) {
+    const c = renderer.xr.getController(i), line = c.children[0];
+    tmp.identity().extractRotation(c.matrixWorld);
+    ray.set(new THREE.Vector3().setFromMatrixPosition(c.matrixWorld), new THREE.Vector3(0, 0, -1).applyMatrix4(tmp));
+    const h = ray.intersectObjects(panel.children, false)[0];
+    if (line) line.scale.z = h ? Math.max(0.02, h.distance / 5) : 1;
+    if (h && buttons.includes(h.object)) { h.object.material.color.copy(HOVER_TINT); hover[c.userData.hand || i] = { m: h.object, t: performance.now() }; }
+  }
+}
+
+let down = null;
+// Quest browser laser: the pointer moves a few pixels between press and release, so allow more there (10 Dec)
+const CLICK_PX = /OculusBrowser|Quest/.test(navigator.userAgent) ? 40 : 5;
+// what is under the pointer is decided at the press, before the laser drifts or the view turns (10 Dec)
+renderer.domElement.addEventListener('pointerdown', e => {
+  const p = new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -e.clientY / innerHeight * 2 + 1);
+  camera.updateMatrixWorld(); panel.updateMatrixWorld(true);
+  ray.setFromCamera(p, camera);
+  down = [e.clientX, e.clientY, performance.now(), hit(ray.ray.origin.clone(), ray.ray.direction.clone())];
+});
+renderer.domElement.addEventListener('pointerup', e => {
+  const moved = down ? Math.hypot(e.clientX - down[0], e.clientY - down[1]) : -1;
+  console.log('pointerup', e.pointerType, 'moved', Math.round(moved), 'ms', down ? Math.round(performance.now() - down[2]) : -1);
+  const quick = down && performance.now() - down[2] < 350;          // a short press counts as a click even if the laser wobbled
+  if (!down || (moved > CLICK_PX && !(quick && moved < 150))) return;   // a drag, not a click
+  const f = down[3]; down = null;
+  if (f) f();
+});
+
+// Trigger: the Quest browser (10 Dec) sent 'squeezestart' but never 'select', so the trigger is also read from the gamepad each frame.
+const lastFire = {};
+function fire(c, i, how) {
+  const now = performance.now();
+  if (now - (lastFire[i] || 0) < 300) return;        // the event and the poll for the same press
+  lastFire[i] = now;
+  console.log('xr trigger', how, i, c.userData.hand, 'panel', panel.visible);
+  c.userData.fire();
+}
+const trigWas = {};
+function pollTriggers() {
+  const s = renderer.xr.getSession();
+  if (!s) return;
+  for (const src of s.inputSources) {
+    const gp = src.gamepad; if (!gp || !gp.buttons.length) continue;
+    const pressed = gp.buttons[0].pressed || gp.buttons[0].value > 0.6 || !!(gp.buttons[4] && gp.buttons[4].pressed), key = src.handedness;   // trigger, or A / X
+    if (pressed && !trigWas[key]) {
+      for (let i = 0; i < 2; i++) { const c = renderer.xr.getController(i); if (c.userData.hand === src.handedness) fire(c, i, 'poll'); }
+    }
+    trigWas[key] = pressed;
+  }
+}
+const factory = new XRControllerModelFactory();
+factory.setPath(new URL('vendor/profiles', location.href).href);
+const tmp = new THREE.Matrix4();
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i);
+  c.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -5)]),
+                       new THREE.LineBasicMaterial({ color: 0xffffff })));
+  c.addEventListener('select', () => fire(c, i, 'event'));
+  c.userData.fire = () => {
+    tmp.identity().extractRotation(c.matrixWorld);
+    const o = new THREE.Vector3().setFromMatrixPosition(c.matrixWorld);
+    const d = new THREE.Vector3(0, 0, -1).applyMatrix4(tmp);
+    const f = hit(o, d, c.userData.hand || i);
+    if (f) f();
+  };
+  c.addEventListener('squeezestart', () => { console.log('xr squeeze', i, c.userData.hand); showHome(); });     // grip button: menu
+  c.addEventListener('connected', e => { c.userData.hand = e.data.handedness; c.userData.gp = e.data.gamepad; });
+  rig.add(c);
+  const grip = renderer.xr.getControllerGrip(i);
+  grip.add(factory.createControllerModel(grip));
+  rig.add(grip);
+}
+
+// ---------------------------------------------------------------- VR locomotion: left stick moves, right stick snap-turns
+let turned = false;
+function locomote(dt) {
+  if (!renderer.xr.isPresenting) return;
+  for (let i = 0; i < 2; i++) {
+    const c = renderer.xr.getController(i), gp = c.userData.gp;
+    if (!gp || gp.axes.length < 4) continue;
+    const x = gp.axes[2], y = gp.axes[3];
+    if (c.userData.hand === 'left' && Math.hypot(x, y) > 0.15) {
+      const dir = new THREE.Vector3(); renderer.xr.getCamera().getWorldDirection(dir); dir.y = 0; dir.normalize();
+      const side = new THREE.Vector3(-dir.z, 0, dir.x);
+      rig.position.addScaledVector(dir, -y * 1.5 * dt).addScaledVector(side, x * 1.5 * dt);
+    }
+    if (c.userData.hand === 'right') {
+      if (Math.abs(x) > 0.7 && !turned) { rig.rotation.y -= Math.sign(x) * Math.PI / 6; turned = true; }
+      if (Math.abs(x) < 0.3) turned = false;
+    }
+  }
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+renderer.xr.addEventListener('sessionstart', () => { const xs = renderer.xr.getSession(); console.log('xr sessionstart', [...xs.inputSources].map(x => x.handedness + ':' + x.targetRayMode).join(' '));
+  xs.addEventListener('visibilitychange', () => console.log('xr visibility', xs.visibilityState));
+  console.log('xr layers', !!(xs.renderState && xs.renderState.layers && xs.renderState.layers.length), 'baseLayer', !!(xs.renderState && xs.renderState.baseLayer));
+  ['selectstart', 'select', 'selectend', 'squeezestart'].forEach(t => xs.addEventListener(t, ev => console.log('xr raw', t, ev.inputSource.handedness, ev.inputSource.targetRayMode)));
+  xs.addEventListener('inputsourceschange', ev => console.log('xr inputs', [...xs.inputSources].map(x => x.handedness + ':' + x.targetRayMode + ':' + x.profiles[0]).join(' '))); rig.position.set(0, 0, 0); setTimeout(showHome, 500); });
+addEventListener('keydown', e => { if (e.key === 'n' && STUDY) nextQuestion(); if (e.key === 'm') showHome(); });
+
+const clock = new THREE.Clock();
+const fpsEl = document.getElementById('fps');
+let frames = 0, fpsT = performance.now(), fps = 0;
+const sizeText = `textured mesh, ${(roomTris / 1e6).toFixed(2)} M triangles`; const sizeTextSplat = LOD ? `Spark LoD: 1.41 M kept, budget ${Math.round(BUDGET / 1000)}k` : FULL ? 'full splat, 410k Gaussians' : `context 40k + job area up to ${Math.round(AREA_N / 1000)}k (r ${AREA_R} m)`;
+renderer.setAnimationLoop(() => {
+  frames++;
+  const now = performance.now();
+  if (now - fpsT > 1000) {
+    fps = Math.round(frames * 1000 / (now - fpsT)); frames = 0; fpsT = now;
+    fpsEl.textContent = `${fps} fps · ${sizeText}`;
+    window.xr001.fps = fps;
+  }
+  locomote(clock.getDelta());
+  updateHover();
+  pollTriggers();
+  if (selBox) selBox.visible = !guided || Math.floor(clock.elapsedTime * 3) % 2 === 0;   // the twin's pick blinks
+  if (!renderer.xr.isPresenting) { controls.update(); if (panel.visible) placePanel(); }
+  renderer.render(scene, camera);
+});
+showHome();
+window.xr001 = Object.assign(window.xr001 || {}, { twin, syncLogs, unsynced, exportLogs, deviceId, data, requests, jobHold, openRequest, byLabel, byId, select, answer, pickObject, nextQuestion, scene, camera, renderer, SESSION });   // for testing from the console
+</script>
+</body>
+</html>

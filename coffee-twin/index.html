@@ -638,6 +638,13 @@ renderer.setAnimationLoop(() => {
   renderer.render(scene, camera);
 });
 showHome();
+// Installed Quest app (TWA, immersive): go straight into VR once the room is loaded; the app launch counts as the user's click.
+// In the browser the page waits for the Enter VR button as before.
+const AS_APP = 'getDigitalGoodsService' in window || matchMedia('(display-mode: standalone)').matches || params.get('autovr') === '1';
+if (AS_APP && navigator.xr && await navigator.xr.isSessionSupported('immersive-vr').catch(() => false)) {
+  navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking'] })
+    .then(s => renderer.xr.setSession(s), e => { console.log('auto VR failed', e); say('Press Enter VR to start.'); });
+}
 window.xr001 = Object.assign(window.xr001 || {}, { twin, syncLogs, unsynced, exportLogs, deviceId, data, requests, jobHold, openRequest, byLabel, byId, select, answer, pickObject, nextQuestion, scene, camera, renderer, SESSION });   // for testing from the console
 </script>
 </body>

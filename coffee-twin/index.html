@@ -757,7 +757,7 @@ function alignLines() { return wrap(alignLines0()); }
 function alignLines0() {
   const lm = LANDMARKS[li], need = LANDMARKS.filter(l => !l.optional).length;
   if (alignStage === 'touch')
-    return [`Place the twin: touch corner ${lm.id} (${li + 1} of ${LANDMARKS.length})`, lm.text,
+    return [...(lostNote && pairs.length === 0 ? [lostNote] : []), `Place the twin: touch corner ${lm.id} (${li + 1} of ${LANDMARKS.length})`, lm.text,
             'Put the yellow ball on the controller exactly on the corner (as in the photo), hold still, pull the trigger.',
             pairs.length ? `Done: ${pairs.map(p => p.id).join(', ')}${skipped.length ? ' · skipped ' + skipped.join(', ') : ''}` : `${need} corners are needed, the last one is a check.`];
   const fit = alignSol ? alignSol.rms * 100 : null;
@@ -822,6 +822,7 @@ function alignDetail() {
            t: [align.position.x, align.position.y, align.position.z].map(v => Math.round(v * 1000) / 1000) };
 }
 function alignDone() {
+  lostNote = '';
   clearMarks(twinMarks); clearMarks(realMarks);
   if (scanView === 'ghost') setScanView('hidden');
   wantAnchor = true;                                     // made in the next XR frame (onsiteFrame)
@@ -884,10 +885,37 @@ function saveAnchor() {
     if (mode === 'home') showHome();
   }, e => { console.log('createAnchor failed', e); onsiteNote += ' (Could not save an anchor.)'; if (mode === 'home') showHome(); });
 }
+let anchorLostSince = 0, lostNote = '';
 function followAnchor() {                                // the anchor's pose is the twin's placement; the headset may refine it
   const frame = renderer.xr.getFrame(); if (!frame) return;
-  const pose = frame.getPose(anchorSpace, renderer.xr.getReferenceSpace()); if (!pose) return;
+  const pose = frame.getPose(anchorSpace, renderer.xr.getReferenceSpace());
+  if (!pose) {                                           // XR_009: the headset cannot find the anchor (its room map changed)
+    if (!anchorLostSince) anchorLostSince = performance.now();
+    else if (performance.now() - anchorLostSince > 3000) placementLost('The headset lost the saved placement (its room map changed).');
+    return;
+  }
+  anchorLostSince = 0;
   new THREE.Matrix4().fromArray(pose.transform.matrix).decompose(align.position, align.quaternion, tmpScale);
+}
+// XR_009: when the headset resets its tracking (new boundary, room setup, recentre) and no anchor holds the twin,
+// the old placement is wrong: say so and go straight to the corner touches (2 fixed corners are enough).
+function placementLost(why) {
+  anchorSpace = null; anchorLostSince = 0;
+  localStorage.removeItem(ANCHOR_KEY);
+  twin.logService({ session: SESSION, request: null, object: null, event: 'align_lost', who: WHO, where: whereNow(), device: deviceNow(), seconds: 0, detail: { why } });
+  lostNote = why + ' Touch the corners again.';
+  console.log('placement lost:', why);
+  startAlign();
+}
+function watchReset() {
+  const ref = renderer.xr.getReferenceSpace();
+  if (!ref || ref.__xr009) return; ref.__xr009 = true;
+  ref.addEventListener('reset', () => {
+    console.log('reference space reset');
+    if (!ONSITE || mode === 'align') return;
+    if (!anchorSpace) placementLost('The headset reset its tracking.');
+    else anchorLostSince = performance.now();           // the anchor will carry the twin over, or followAnchor gives up
+  });
 }
 
 // ---- guide line from in front of you to the selected object
@@ -913,6 +941,7 @@ function onsiteFrame(t) {
   }
   if (!ONSITE) { guide.visible = false; return; }
   if (mode === 'align' && alignStage === 'adjust') fineTune(dt);
+  watchReset();
   if (wantAnchor) saveAnchor();
   if (anchorSpace && mode !== 'align') followAnchor();
   updateGuide();

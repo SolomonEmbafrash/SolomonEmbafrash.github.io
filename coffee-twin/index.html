@@ -262,7 +262,8 @@ function showPanel(o) {
     opts = [...requests.map(r => ({ id: 'request', target: r.id, wide: true,
               label: `${r.done ? '✓ ' : jobHold(r) ? 'on hold: ' : ''}${r.title} · ${byId[r.object] ? nameOf(byId[r.object]) : r.object}${r.priority === 'high' ? ' · HIGH' : ''}` })),
             ...(ONSITE ? [{ id: 'align', label: 'Align twin' }, { id: 'scanview', label: `Scan: ${scanView}` }] : []),
-            { id: 'sync', label: `Sync logs (${unsynced()})` }, { id: 'hide', label: 'Hide menu' }];
+            { id: 'sync', label: `Sync logs (${unsynced()})` }, { id: 'hide', label: 'Hide menu' },
+            ...(renderer.xr.isPresenting ? [{ id: 'exit', label: 'Exit' }] : [])];
   } else if (mode === 'request') {
     const r = activeReq;
     head = [`${r.title}${r.done ? ' (done)' : ''}`, `${nameOf(o)} (${o.id}) · ${o.size || ''}`,
@@ -458,6 +459,11 @@ async function answer(a) {
   if (a.id === 'aadjust') { alignStage = 'adjust'; if (scanView === 'hidden') setScanView('ghost'); return showPanel(null); }
   if (a.id === 'acheck') { alignStage = 'check'; return showPanel(null); }
   if (a.id === 'adone') return alignDone();
+  if (a.id === 'exit') {                       // XR_009: leave the headset view and close the app (logs are already stored on the device)
+    const xs = renderer.xr.getSession();
+    (xs ? xs.end() : Promise.resolve()).catch(() => {}).then(() => { if (AS_APP) setTimeout(() => window.close(), 300); });
+    return;
+  }
   if (a.id === 'sync') {                       // send the logs on this device to the PC (sync_service.py)
     say('Syncing logs ...');
     const r = await syncLogs(SYNC_URL);
@@ -774,6 +780,7 @@ function alignOpts() {
     if (LANDMARKS[li] && LANDMARKS[li].optional) o.push({ id: 'askip', label: 'Skip (moved)' });
     if (li > 0) o.push({ id: 'aback', label: 'Back' });
     o.push({ id: 'menu', label: 'Cancel' });
+    if (renderer.xr.isPresenting) o.push({ id: 'exit', label: 'Exit' });
     return o;
   }
   if (alignStage === 'check')

@@ -1,8 +1,8 @@
-// XR_007 offline twin: what twin_service.py (XR_006) did on the PC, now in the page, so the app runs on the headset alone.
+// XR_009 offline twin (from XR_007): what twin_service.py (XR_006) did on the PC, now in the page, so the app runs on the headset alone.
 // Data comes with the app (data/scene.json, questions.json, requests.json, pick.bin); logs stay on the headset
 // (localStorage) until "Sync logs" sends them to the PC (sync_service.py, POST /api/sync).
-const KEY = 'xr007_log_v1';             // {sessions:[], answers:[], service:[]}, each record has uid and synced
-const DEVICE_KEY = 'xr007_device';
+const KEY = 'xr009_log_v1';             // {sessions:[], answers:[], service:[]}, each record has uid and synced
+const DEVICE_KEY = 'xr009_device';
 
 const nowIso = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 const rnd = n => Math.floor(Math.random() * n);
@@ -10,11 +10,16 @@ const uid = () => Date.now().toString(36) + '-' + Math.random().toString(36).sli
 
 function loadLog() {
   try { const l = JSON.parse(localStorage.getItem(KEY)); if (l && l.sessions) return l; } catch (e) { }
+  // first start after an update of the installed app: take over the XR_007 log (records keep their uid and synced flag)
+  try {
+    const o = JSON.parse(localStorage.getItem('xr007_log_v1'));
+    if (o && o.sessions) { localStorage.setItem(KEY, JSON.stringify(o)); return o; }
+  } catch (e) { }
   return { sessions: [], answers: [], service: [] };
 }
 function saveLog(l) { localStorage.setItem(KEY, JSON.stringify(l)); }
 export function deviceId() {
-  let d = localStorage.getItem(DEVICE_KEY);
+  let d = localStorage.getItem(DEVICE_KEY) || localStorage.getItem('xr007_device');
   if (!d) { d = 'quest-' + Math.random().toString(36).slice(2, 8); localStorage.setItem(DEVICE_KEY, d); }
   return d;
 }
@@ -79,6 +84,7 @@ export async function loadTwin(base = 'data/') {
   function logService(a) {
     const rec = { uid: uid(), time: nowIso(), session: a.session, request: a.request, object: a.object, event: a.event,
                   seconds: a.seconds, who: a.who || 'unknown', where: a.where || 'remote', device: a.device, client: deviceId(), synced: false };
+    if (a.detail !== undefined) rec.detail = a.detail;      // XR_008: alignment quality for event 'align'
     const l = loadLog(); l.service.push(rec); saveLog(l);
     return { ok: true, saved: rec };
   }

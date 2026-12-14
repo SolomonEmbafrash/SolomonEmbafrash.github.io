@@ -1,6 +1,6 @@
 {
- "name": "Coffee twin (XR_007)",
- "short_name": "Coffee twin",
+ "name": "Coffee twin on site (XR_009)",
+ "short_name": "Twin on site",
  "start_url": "./index.html",
  "scope": "./",
  "display": "standalone",

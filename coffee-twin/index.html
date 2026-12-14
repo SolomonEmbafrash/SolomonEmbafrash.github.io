@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Coffee twin</title>
+<title>Coffee twin on site (XR_009)</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <meta name="theme-color" content="#202228">
@@ -22,7 +22,7 @@
 </head>
 <body>
 <div id="info">
-  <b>XR_007</b>: service requests and object information from the twin. Works offline; logs stay on this device until synced.<br>
+  <b>XR_009</b>: the twin on site. On site = passthrough: touch 2-3 marked corners once to place the twin, then jobs, object info and questions appear on the real objects. Remote = VR as before. Works offline; logs stay on this device until synced.<br>
   Pick a request: the twin takes you to the object and shows the steps. Point at any object (trigger / click) to see what the twin knows.<br>
   VR: left stick moves, right stick turns, grip button = menu. Desktop: drag to look, wheel to zoom, M = menu.<br>
   <span id="status">loading ...</span><br>
@@ -34,13 +34,14 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { VRButton } from 'three/addons/webxr/VRButton.js';
 import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';   // XR_006: the room is a textured mesh, not a splat
-import { loadTwin, syncLogs, unsynced, exportLogs, deviceId } from './twin.js';   // XR_007: the twin runs in the page
+import { loadTwin, syncLogs, unsynced, exportLogs, deviceId } from './twin.js';
+import { solveAlign } from './align.js';   // XR_008: twin -> real room   // XR_007: the twin runs in the page
 // XR_007 (11 Dec): offline app. Everything is cached by sw.js on first load; the PC is only needed to sync logs.
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').then(r => console.log('sw', r.scope), e => console.log('sw failed', e));
 // logs go to the PC: the same server when the app comes from sync_service.py, else the PC over USB (adb reverse tcp:8792 tcp:8792)
 const SYNC_URL = new URLSearchParams(location.search).get('sync') ||
   (/^(localhost|127\.0\.0\.1)$/.test(location.hostname) || /^192\.168\.|^10\./.test(location.hostname)
-    ? new URL('api/sync', location.href).href : 'http://localhost:8792/api/sync');
+    ? new URL('api/sync', location.href).href : 'http://localhost:8796/api/sync');
 
 const params = new URLSearchParams(location.search);
 const WHO = params.get('who') || 'unknown';
@@ -57,7 +58,7 @@ const statusEl = document.getElementById('status');
 const say = t => { statusEl.textContent = t; };
 
 // ---------------------------------------------------------------- renderer, rig, world
-const renderer = new THREE.WebGLRenderer({ antialias: false });
+const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true });   // alpha: passthrough shows through on site
 renderer.setPixelRatio(Math.min(devicePixelRatio, PIX));
 renderer.setSize(innerWidth, innerHeight);
 renderer.xr.enabled = true;
@@ -70,7 +71,7 @@ if (navigator.xr && params.get('layers') !== '1') {
   const rs = navigator.xr.requestSession.bind(navigator.xr);
   navigator.xr.requestSession = (m, init = {}) => rs(m, { ...init, optionalFeatures: (init.optionalFeatures || []).filter(f => f !== 'layers') });
 }
-document.body.appendChild(VRButton.createButton(renderer));
+// XR_008: two start buttons (Remote VR / On site passthrough) instead of the VR button; made further down
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x202228);
@@ -84,7 +85,9 @@ const controls = new OrbitControls(camera, renderer.domElement);
 // the twin is in the laser frame (z up); turn it to three.js (y up) and put the start point at the origin
 const world = new THREE.Group();
 world.rotation.x = -Math.PI / 2;
-scene.add(world);
+const align = new THREE.Group();             // XR_008: where the twin sits in the real room (identity = as before)
+scene.add(align);
+align.add(world);
 
 const twin = await loadTwin('data/');
 const data = twin.objects();
@@ -248,12 +251,17 @@ function showPanel(o) {
   clearPanel();
   let head, opts, px = 34, h = 460;
   const relBtn = { id: 'relations', label: 'Show relations' }, menu = { id: 'menu', label: 'Menu' };
-  if (mode === 'home' && !STUDY) {
+  if (mode === 'align') {
+    head = alignLines(); px = 32; h = 56 * (head.length + 1);
+    opts = alignOpts();
+  } else if (mode === 'home' && !STUDY) {
     const open = requests.filter(r => !r.done && !jobHold(r)).length, held = requests.filter(r => !r.done && jobHold(r)).length;
     head = ['Service requests', `${open} open · ${held ? held + ' on hold · ' : ''}${requests.length - open - held} done · or point at any object for information`];
     px = 40; h = 220;
+    if (ONSITE && onsiteNote) { head.push(onsiteNote); h = 300; }
     opts = [...requests.map(r => ({ id: 'request', target: r.id, wide: true,
               label: `${r.done ? '✓ ' : jobHold(r) ? 'on hold: ' : ''}${r.title} · ${byId[r.object] ? nameOf(byId[r.object]) : r.object}${r.priority === 'high' ? ' · HIGH' : ''}` })),
+            ...(ONSITE ? [{ id: 'align', label: 'Align twin' }, { id: 'scanview', label: `Scan: ${scanView}` }] : []),
             { id: 'sync', label: `Sync logs (${unsynced()})` }, { id: 'hide', label: 'Hide menu' }];
   } else if (mode === 'request') {
     const r = activeReq;
@@ -302,6 +310,8 @@ function showPanel(o) {
   }
   const hm = 0.8 * h / 1024;
   addPlane(textCanvas(head, 1024, h, '#000000cc', '#fff', px), 0.8, hm, 0.06 + hm / 2);
+  const lmPhoto = mode === 'align' && alignStage === 'touch' && LANDMARKS[li] ? lmTex[LANDMARKS[li].id] : null;
+  if (lmPhoto) addPlane(lmPhoto, 0.8, 0.6, 0.06 + hm + 0.31);      // XR_009: which corner to touch
   let row = 0, col = 0;
   opts.forEach((a, i) => {
     if (a.wide && col) { row++; col = 0; }
@@ -346,8 +356,8 @@ function placePanel() {
 function showHome() { deselect(); activeReq = null; mode = 'home'; showPanel(null); }
 
 function logService(r, event) {
-  return Promise.resolve(twin.logService({ session: SESSION, request: r.id, object: r.object, event, who: WHO, where: WHERE,
-                           device: renderer.xr.isPresenting ? 'headset' : 'desktop',
+  return Promise.resolve(twin.logService({ session: SESSION, request: r.id, object: r.object, event, who: WHO, where: whereNow(),
+                           device: deviceNow(), detail: event === 'align' ? alignDetail() : undefined,
                            seconds: Math.round((performance.now() - reqStart) / 100) / 10 }));
 }
 
@@ -398,6 +408,7 @@ async function showList() {
 }
 
 function goTo(o) {                         // stand back from the object (more for big ones), on the room-centre side, facing it
+  if (ONSITE) return;                      // XR_008: on site you walk there yourself; a line points to the object
   const c = toScene(o.centroid);
   const away = toScene([...data.start_xy, data.floor_z]).sub(c); away.y = 0;
   if (away.length() < 0.01) away.set(0, 0, 1);
@@ -439,6 +450,14 @@ function deselect() {
 async function answer(a) {
   if (a.id === 'close' || a.id === 'menu') return showHome();
   if (a.id === 'hide') { panel.visible = false; return; }
+  if (a.id === 'align') return startAlign();
+  if (a.id === 'scanview') { setScanView(NEXT_VIEW[scanView]); return showPanel(mode === 'home' || mode === 'align' ? null : current); }
+  if (a.id === 'aback') return alignBack();
+  if (a.id === 'askip') return alignSkip();
+  if (a.id === 'aredo') return startAlign();
+  if (a.id === 'aadjust') { alignStage = 'adjust'; if (scanView === 'hidden') setScanView('ghost'); return showPanel(null); }
+  if (a.id === 'acheck') { alignStage = 'check'; return showPanel(null); }
+  if (a.id === 'adone') return alignDone();
   if (a.id === 'sync') {                       // send the logs on this device to the PC (sync_service.py)
     say('Syncing logs ...');
     const r = await syncLogs(SYNC_URL);
@@ -464,7 +483,7 @@ async function answer(a) {
   }
   const body = { object: o.id, type: o.question.type, question: o.question.text, answer: a.id,
                  name: a.name || (a.id === 'name' || a.id === 'yes' ? o.name : a.id === 'second' ? o.second_opinion : null),
-                 who: WHO, where: WHERE, device: renderer.xr.isPresenting ? 'headset' : 'desktop',
+                 who: WHO, where: whereNow(), device: deviceNow(),
                  session: SESSION, order: STUDY ? ORDER : null, guided,
                  context: activeReq ? activeReq.id : STUDY ? 'study' : 'browse',
                  seconds: Math.round((performance.now() - shownAt) / 100) / 10 };
@@ -505,6 +524,7 @@ function hit(origin, direction, hand) {
     if (m && buttons.includes(m)) return () => answer(m.userData.answer);
     if (ray.intersectObjects(panel.children, false).length) return null;   // on the panel but not a button: do nothing
   }
+  if (ONSITE && mode === 'align') return () => alignClick(origin, direction, hand);
   return () => pickObject(origin, direction);
 }
 // VR hover: the button under each controller ray lights up, and the ray stops at the panel
@@ -590,7 +610,7 @@ for (let i = 0; i < 2; i++) {
 // ---------------------------------------------------------------- VR locomotion: left stick moves, right stick snap-turns
 let turned = false;
 function locomote(dt) {
-  if (!renderer.xr.isPresenting) return;
+  if (!renderer.xr.isPresenting || ONSITE) return;     // on site the sticks fine-tune the alignment instead
   for (let i = 0; i < 2; i++) {
     const c = renderer.xr.getController(i), gp = c.userData.gp;
     if (!gp || gp.axes.length < 4) continue;
@@ -615,7 +635,7 @@ renderer.xr.addEventListener('sessionstart', () => { const xs = renderer.xr.getS
   xs.addEventListener('visibilitychange', () => console.log('xr visibility', xs.visibilityState));
   console.log('xr layers', !!(xs.renderState && xs.renderState.layers && xs.renderState.layers.length), 'baseLayer', !!(xs.renderState && xs.renderState.baseLayer));
   ['selectstart', 'select', 'selectend', 'squeezestart'].forEach(t => xs.addEventListener(t, ev => console.log('xr raw', t, ev.inputSource.handedness, ev.inputSource.targetRayMode)));
-  xs.addEventListener('inputsourceschange', ev => console.log('xr inputs', [...xs.inputSources].map(x => x.handedness + ':' + x.targetRayMode + ':' + x.profiles[0]).join(' '))); rig.position.set(0, 0, 0); setTimeout(showHome, 500); });
+  xs.addEventListener('inputsourceschange', ev => console.log('xr inputs', [...xs.inputSources].map(x => x.handedness + ':' + x.targetRayMode + ':' + x.profiles[0]).join(' '))); rig.position.set(0, 0, 0); rig.rotation.set(0, 0, 0); onSessionStart(xs); });
 addEventListener('keydown', e => { if (e.key === 'n' && STUDY) nextQuestion(); if (e.key === 'm') showHome(); });
 
 const clock = new THREE.Clock();
@@ -633,19 +653,284 @@ renderer.setAnimationLoop(() => {
   locomote(clock.getDelta());
   updateHover();
   pollTriggers();
+  onsiteFrame(clock.elapsedTime);
   if (selBox) selBox.visible = !guided || Math.floor(clock.elapsedTime * 3) % 2 === 0;   // the twin's pick blinks
   if (!renderer.xr.isPresenting) { controls.update(); if (panel.visible) placePanel(); }
   renderer.render(scene, camera);
 });
+
+// ================================================================ XR_008/XR_009: on site (passthrough) and alignment (XR_009: touch)
+// On site the headset shows the real room (immersive-ar = passthrough on the Quest). The scan is hidden or a ghost, and the
+// twin's boxes, lines and panels sit on the real objects once the twin is aligned.
+// XR_009: touch alignment. Corners picked in advance on the scan (data/landmarks.json, each with a photo) are touched one
+// by one with the controller tip (trigger). Two fix the turn and the shift; a third checks them. Then the person checks the
+// fit (ghost + yellow/green balls) and accepts, redoes, or fine-tunes with the sticks. Done saves an anchor, so the next
+// session on this headset places the twin by itself.
+let ONSITE = false, scanView = 'full', xrMode = null, onsiteNote = '';
+const BG = scene.background;
+const NEXT_VIEW = { hidden: 'ghost', ghost: 'full', full: 'hidden' };
+function whereNow() { return ONSITE ? 'onsite' : WHERE; }
+function deviceNow() { return renderer.xr.isPresenting ? (ONSITE ? 'headset-passthrough' : 'headset') : 'desktop'; }
+const roomMats = [];
+baseSplat.traverse(m => { if (m.isMesh) roomMats.push(m.material); });
+function setScanView(v) {
+  scanView = v;
+  baseSplat.visible = v !== 'hidden';
+  for (const m of roomMats) { m.transparent = v === 'ghost'; m.opacity = v === 'ghost' ? 0.35 : 1; m.depthWrite = v !== 'ghost'; m.needsUpdate = true; }
+}
+
+// ---- start buttons
+const startBox = document.createElement('div');
+startBox.style.cssText = 'position:absolute;top:14px;right:14px;display:flex;gap:10px';
+document.body.appendChild(startBox);
+function addStart(label, xmode, features) {
+  const b = document.createElement('button');
+  b.textContent = label;
+  b.style.cssText = 'padding:12px 18px;font:bold 15px system-ui;border-radius:8px;border:1px solid #fff8;background:#2f343ccc;color:#fff;cursor:pointer';
+  b.disabled = true;
+  startBox.appendChild(b);
+  if (navigator.xr) navigator.xr.isSessionSupported(xmode).then(ok => { b.disabled = !ok; if (!ok) b.textContent = label + ' (not supported)'; }, () => {});
+  else b.textContent = label + ' (no WebXR)';
+  b.onclick = () => navigator.xr.requestSession(xmode, { optionalFeatures: features })
+    .then(sx => { xrMode = xmode; return renderer.xr.setSession(sx); })
+    .catch(e => { console.log('start failed', xmode, e); say(`Could not start ${label}: ${e.message || e}`); });
+}
+addStart('Remote (VR)', 'immersive-vr', ['local-floor', 'bounded-floor', 'hand-tracking']);
+addStart('On site (passthrough)', 'immersive-ar', ['local-floor', 'bounded-floor', 'hand-tracking', 'anchors']);
+
+async function onSessionStart(xs) {
+  startBox.style.display = 'none';
+  ONSITE = xrMode === 'immersive-ar' || xs.environmentBlendMode === 'alpha-blend' || xs.environmentBlendMode === 'additive';
+  console.log('session', xrMode, 'blend', xs.environmentBlendMode, 'onsite', ONSITE);
+  if (!ONSITE) { setTimeout(showHome, 500); return; }
+  scene.background = null; renderer.setClearColor(0x000000, 0);
+  setScanView('hidden');
+  if (await restoreAnchor(xs)) {
+    onsiteNote = 'Twin placed from the saved alignment. If it looks off: Align twin.';
+    setTimeout(showHome, 500);
+  } else setTimeout(startAlign, 500);
+}
+renderer.xr.addEventListener('sessionend', () => {
+  ONSITE = false; xrMode = null; anchorSpace = null;
+  scene.background = BG; renderer.setClearColor(0x000000, 1); setScanView('full');
+  startBox.style.display = 'flex';
+  if (mode === 'align') showHome();
+});
+
+// ---- XR_009: touch alignment on landmark corners
+const LANDMARKS = (await (await fetch('data/landmarks.json')).json()).landmarks;
+const lmTex = {};
+for (const lm of LANDMARKS) if (lm.photo) { const t = new THREE.TextureLoader().load('data/' + lm.photo); t.colorSpace = THREE.SRGBColorSpace; lmTex[lm.id] = t; }
+let pairs = [], skipped = [], li = 0, alignStage = 'touch', alignSol = null, handTuned = false, alignStart = 0;
+const realMarks = new THREE.Group(); scene.add(realMarks);     // touched corners, in the room (green)
+const twinMarks = new THREE.Group(); align.add(twinMarks);     // the same corners on the twin, move with it (yellow)
+const ball = (color, r = 0.015) => { const m = new THREE.Mesh(new THREE.SphereGeometry(r, 16, 10), new THREE.MeshBasicMaterial({ color, depthTest: false })); m.renderOrder = 960; return m; };
+// the touch point: a bright ball at the start of the controller ray (the front of the controller ring)
+const tips = [0, 1].map(i => { const b = ball(0xfff27a, 0.012); b.visible = false; renderer.xr.getController(i).add(b); return b; });
+const tipHist = { left: [], right: [] };                       // recent tip positions: the trigger pull jerks the controller
+function tipBefore(hand, ms = 150) {
+  const h = tipHist[hand] || [], t = performance.now() - ms;
+  for (let k = h.length - 1; k >= 0; k--) if (h[k].t <= t) return h[k].p.clone();
+  return h.length ? h[0].p.clone() : null;
+}
+function lmLocal(lm) { world.updateMatrix(); return new THREE.Vector3(...lm.laser).applyMatrix4(world.matrix); }   // in the align frame
+
+function startAlign() {
+  deselect(); mode = 'align'; alignStage = 'touch'; alignStart = performance.now();
+  pairs = []; skipped = []; li = 0; alignSol = null; handTuned = false;
+  clearMarks(twinMarks); clearMarks(realMarks);
+  setScanView('hidden');                                       // nothing to aim at: just the real room and the photo
+  showPanel(null);
+}
+// long instructions wrapped into lines that fit the panel (textCanvas squeezes a line that is too long)
+function wrap(lines, n = 58) {
+  const out = [];
+  for (const t of lines) {
+    if (out.length === 0 || t.length <= n) { out.push(t); continue; }
+    let cur = '';
+    for (const w of t.split(' ')) { if ((cur + ' ' + w).trim().length > n) { out.push(cur); cur = w; } else cur = (cur + ' ' + w).trim(); }
+    if (cur) out.push(cur);
+  }
+  return out;
+}
+function alignLines() { return wrap(alignLines0()); }
+function alignLines0() {
+  const lm = LANDMARKS[li], need = LANDMARKS.filter(l => !l.optional).length;
+  if (alignStage === 'touch')
+    return [`Place the twin: touch corner ${lm.id} (${li + 1} of ${LANDMARKS.length})`, lm.text,
+            'Put the yellow ball on the controller exactly on the corner (as in the photo), hold still, pull the trigger.',
+            pairs.length ? `Done: ${pairs.map(p => p.id).join(', ')}${skipped.length ? ' · skipped ' + skipped.join(', ') : ''}` : `${need} corners are needed, the last one is a check.`];
+  const fit = alignSol ? alignSol.rms * 100 : null;
+  if (alignStage === 'check')
+    return ['Check the fit', pairs.length >= 3 ? `Fit error ${fit.toFixed(1)} cm (under 3 cm is good)` : `${pairs.length} corners, no check corner: look carefully.`,
+            'The ghost should sit on the real counter, walls and doors. Yellow (twin) and green (touched) balls should overlap.',
+            'Looks right = save. Adjust = move it with the sticks. Redo = touch the corners again.'];
+  return ['Fine-tune with the sticks', 'Left stick: slide the twin. Right stick: turn (left/right), height (up/down).',
+          'Watch an edge far away (a door frame, the end of the counter) while you turn.', `Ghost: ${scanView}`];
+}
+function alignOpts() {
+  if (alignStage === 'touch') {
+    const o = [];
+    if (LANDMARKS[li] && LANDMARKS[li].optional) o.push({ id: 'askip', label: 'Skip (moved)' });
+    if (li > 0) o.push({ id: 'aback', label: 'Back' });
+    o.push({ id: 'menu', label: 'Cancel' });
+    return o;
+  }
+  if (alignStage === 'check')
+    return [{ id: 'adone', label: 'Looks right' }, { id: 'aadjust', label: 'Adjust' }, { id: 'aredo', label: 'Redo' }, { id: 'scanview', label: `Ghost: ${scanView}` }];
+  return [{ id: 'adone', label: 'Done' }, { id: 'acheck', label: 'Back to check' }, { id: 'scanview', label: `Ghost: ${scanView}` }];
+}
+function alignClick(origin, direction, hand) {
+  if (alignStage !== 'touch' || !LANDMARKS[li]) return;
+  const real = tipBefore(hand) || origin.clone();              // the rig is not moved on site: this is the room
+  const lm = LANDMARKS[li];
+  pairs.push({ id: lm.id, twin: lmLocal(lm).toArray(), real: real.toArray() });
+  const m = ball(0x3cc45a); m.position.copy(real); realMarks.add(m);
+  li++;
+  nextTouch();
+}
+function alignSkip() { skipped.push(LANDMARKS[li].id); li++; nextTouch(); }
+function alignBack() {
+  li = Math.max(0, li - 1);
+  const id = LANDMARKS[li].id;
+  if (skipped[skipped.length - 1] === id) skipped.pop();
+  else if (pairs.length && pairs[pairs.length - 1].id === id) { pairs.pop(); realMarks.remove(realMarks.children[realMarks.children.length - 1]); }
+  showPanel(null);
+}
+function nextTouch() {
+  if (li < LANDMARKS.length) return showPanel(null);
+  if (pairs.length < 2) { onsiteNote = 'At least 2 corners are needed.'; return startAlign(); }
+  solvePairs();
+  clearMarks(twinMarks);
+  for (const p of pairs) { const m = ball(0xf2c418, 0.02); m.position.fromArray(p.twin); twinMarks.add(m); }
+  alignStage = 'check'; setScanView('ghost');
+  showPanel(null);
+}
+function solvePairs() {
+  if (!pairs.length) { alignSol = null; return; }
+  const a = solveAlign(pairs);
+  alignSol = a;
+  align.rotation.set(0, a.yaw, 0); align.position.set(a.tx, a.ty, a.tz); align.updateMatrixWorld(true);
+  console.log('align', pairs.map(p => p.id).join(''), 'rms cm', (a.rms * 100).toFixed(1), 'res cm', a.res.map(r => (r * 100).toFixed(1)).join(' '),
+              'yaw deg', (a.yaw * 180 / Math.PI).toFixed(1));
+}
+function clearMarks(group) { while (group.children.length) group.remove(group.children[0]); }
+function alignDetail() {
+  return { method: 'touch', corners: pairs.map(p => p.id), skipped, rms_cm: alignSol ? Math.round(alignSol.rms * 1000) / 10 : null,
+           res_cm: alignSol ? alignSol.res.map(r => Math.round(r * 1000) / 10) : null, hand_tuned: handTuned,
+           yaw_deg: Math.round(align.rotation.y * 1800 / Math.PI) / 10,
+           t: [align.position.x, align.position.y, align.position.z].map(v => Math.round(v * 1000) / 1000) };
+}
+function alignDone() {
+  clearMarks(twinMarks); clearMarks(realMarks);
+  if (scanView === 'ghost') setScanView('hidden');
+  wantAnchor = true;                                     // made in the next XR frame (onsiteFrame)
+  twin.logService({ session: SESSION, request: null, object: null, event: 'align', who: WHO, where: whereNow(), device: deviceNow(),
+                    seconds: Math.round((performance.now() - alignStart) / 100) / 10, detail: alignDetail() });
+  onsiteNote = alignSol && pairs.length >= 3 ? `Placed with ${pairs.length} corners, fit error ${(alignSol.rms * 100).toFixed(1)} cm.`
+             : `Placed with ${pairs.length} corners.`;
+  if (handTuned) onsiteNote += ' Fine-tuned by hand.';
+  showHome();
+}
+
+// ---- sticks fine-tune the twin while aligning
+function fineTune(dt) {
+  for (let i = 0; i < 2; i++) {
+    const c = renderer.xr.getController(i), gp = c.userData.gp;
+    if (!gp || gp.axes.length < 4) continue;
+    const x = gp.axes[2], y = gp.axes[3];
+    if (Math.hypot(x, y) < 0.15) continue;
+    const { eye, dir } = headPose(), side = new THREE.Vector3(-dir.z, 0, dir.x);
+    if (c.userData.hand === 'left') {
+      align.position.addScaledVector(dir, -y * 0.3 * dt).addScaledVector(side, x * 0.3 * dt);
+    } else if (c.userData.hand === 'right') {
+      if (Math.abs(x) > 0.15) {                          // turn about the vertical line through the head
+        const d = -x * 0.35 * dt, v = align.position.clone().sub(eye); v.y = 0;
+        v.applyAxisAngle(new THREE.Vector3(0, 1, 0), d);
+        align.position.set(eye.x + v.x, align.position.y, eye.z + v.z);
+        align.rotation.y += d;
+      }
+      if (Math.abs(y) > 0.15) align.position.y += -y * 0.1 * dt;
+    }
+    handTuned = true;
+  }
+}
+
+// ---- anchor: the alignment survives to the next session on this headset
+let anchorSpace = null, wantAnchor = false;
+const ANCHOR_KEY = 'xr009_anchor';
+const tmpScale = new THREE.Vector3();
+async function restoreAnchor(xs) {
+  const h = localStorage.getItem(ANCHOR_KEY);
+  if (!h || !xs.restorePersistentAnchor) return false;
+  try { const a = await xs.restorePersistentAnchor(h); anchorSpace = a.anchorSpace; console.log('anchor restored', h); return true; }
+  catch (e) { console.log('anchor restore failed', e); return false; }
+}
+function saveAnchor() {
+  wantAnchor = false;
+  const frame = renderer.xr.getFrame(), ref = renderer.xr.getReferenceSpace();
+  if (!frame || !frame.createAnchor) { onsiteNote += ' (This browser cannot save it: align again next time.)'; if (mode === 'home') showHome(); return; }
+  const p = align.position, q = align.quaternion;
+  frame.createAnchor(new XRRigidTransform({ x: p.x, y: p.y, z: p.z }, { x: q.x, y: q.y, z: q.z, w: q.w }), ref).then(async a => {
+    anchorSpace = a.anchorSpace;
+    const xs = renderer.xr.getSession(), old = localStorage.getItem(ANCHOR_KEY);
+    if (a.requestPersistentHandle) {
+      const h = await a.requestPersistentHandle();
+      localStorage.setItem(ANCHOR_KEY, h);
+      if (old && old !== h && xs.deletePersistentAnchor) xs.deletePersistentAnchor(old).catch(() => {});
+      onsiteNote += ' Saved for next time.';
+    } else onsiteNote += ' (Kept for this session only.)';
+    console.log('anchor saved', localStorage.getItem(ANCHOR_KEY));
+    if (mode === 'home') showHome();
+  }, e => { console.log('createAnchor failed', e); onsiteNote += ' (Could not save an anchor.)'; if (mode === 'home') showHome(); });
+}
+function followAnchor() {                                // the anchor's pose is the twin's placement; the headset may refine it
+  const frame = renderer.xr.getFrame(); if (!frame) return;
+  const pose = frame.getPose(anchorSpace, renderer.xr.getReferenceSpace()); if (!pose) return;
+  new THREE.Matrix4().fromArray(pose.transform.matrix).decompose(align.position, align.quaternion, tmpScale);
+}
+
+// ---- guide line from in front of you to the selected object
+const guide = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]),
+                             new THREE.LineBasicMaterial({ color: COL.sel, depthTest: false }));
+guide.renderOrder = 950; guide.visible = false; guide.frustumCulled = false; scene.add(guide);
+function updateGuide() {
+  if (!ONSITE || !current || mode === 'align') { guide.visible = false; return; }
+  const { eye, dir } = headPose(), a = eye.clone().addScaledVector(dir, 0.5); a.y -= 0.35;
+  const b = toScene(current.centroid), pos = guide.geometry.attributes.position;
+  pos.setXYZ(0, a.x, a.y, a.z); pos.setXYZ(1, b.x, b.y, b.z); pos.needsUpdate = true;
+  guide.visible = true;
+}
+
+let lastT = 0;
+function onsiteFrame(t) {
+  const dt = Math.min(0.1, t - lastT); lastT = t;
+  for (const b of tips) b.visible = ONSITE && mode === 'align' && alignStage === 'touch';
+  if (ONSITE && mode === 'align') for (let i = 0; i < 2; i++) {          // keep 0.5 s of tip positions per hand
+    const c = renderer.xr.getController(i), h = tipHist[c.userData.hand]; if (!h) continue;
+    h.push({ t: performance.now(), p: new THREE.Vector3().setFromMatrixPosition(c.matrixWorld) });
+    while (h.length && performance.now() - h[0].t > 500) h.shift();
+  }
+  if (!ONSITE) { guide.visible = false; return; }
+  if (mode === 'align' && alignStage === 'adjust') fineTune(dt);
+  if (wantAnchor) saveAnchor();
+  if (anchorSpace && mode !== 'align') followAnchor();
+  updateGuide();
+}
+
 showHome();
 // Installed Quest app (TWA, immersive): go straight into VR once the room is loaded; the app launch counts as the user's click.
 // In the browser the page waits for the Enter VR button as before.
 const AS_APP = 'getDigitalGoodsService' in window || matchMedia('(display-mode: standalone)').matches || params.get('autovr') === '1';
-if (AS_APP && navigator.xr && await navigator.xr.isSessionSupported('immersive-vr').catch(() => false)) {
-  navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking'] })
-    .then(s => renderer.xr.setSession(s), e => { console.log('auto VR failed', e); say('Press Enter VR to start.'); });
+// XR_009: as the installed app it starts on site (passthrough); VR only if passthrough is not offered
+if (AS_APP && navigator.xr) {
+  const ar = await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
+  const m = ar ? 'immersive-ar' : 'immersive-vr';
+  if (ar || await navigator.xr.isSessionSupported('immersive-vr').catch(() => false))
+    navigator.xr.requestSession(m, { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking', ...(ar ? ['anchors'] : [])] })
+      .then(sx => { xrMode = m; return renderer.xr.setSession(sx); }, e => { console.log('auto start failed', e); say('Press a start button.'); });
 }
-window.xr001 = Object.assign(window.xr001 || {}, { twin, syncLogs, unsynced, exportLogs, deviceId, data, requests, jobHold, openRequest, byLabel, byId, select, answer, pickObject, nextQuestion, scene, camera, renderer, SESSION });   // for testing from the console
+window.xr001 = Object.assign(window.xr001 || {}, { align, solveAlign, alignState: () => ({ ONSITE, pairs, alignSol, scanView, mode, li, alignStage, skipped }), _test: { startAlign, alignClick, alignDone, alignSkip, alignBack, LANDMARKS, lmLocal, setOnsite: v => { ONSITE = v; } }, twin, syncLogs, unsynced, exportLogs, deviceId, data, requests, jobHold, openRequest, byLabel, byId, select, answer, pickObject, nextQuestion, scene, camera, renderer, SESSION });   // for testing from the console
 </script>
 </body>
 </html>

@@ -1,0 +1,47 @@
+{
+ "_note": "Landmark corners for on-site alignment (XR_009). laser = straight frame (SEG_003, z up, floor z = 0). Picked from work/landmark_candidates.json (landmarks.py) and checked on the photos (thumbs.py): outer corners of tops where the mesh reaches the corner. A and B are fixed (kitchen counter); D is a table corner (it can be moved, so it is optional and used as a check). Edit here, then run thumbs.py.",
+ "landmarks": [
+  {
+   "id": "A",
+   "text": "Kitchen counter: LEFT front corner, next to the tall fridge",
+   "laser": [
+    2.41,
+    2.83,
+    0.91
+   ],
+   "gap_cm": 3,
+   "optional": false,
+   "photo": "landmarks/A.jpg",
+   "photo_from": "261207_154006_06_01",
+   "photo_dist_m": 2.32
+  },
+  {
+   "id": "B",
+   "text": "Kitchen counter: RIGHT front corner, at the brick wall",
+   "laser": [
+    4.56,
+    2.82,
+    0.91
+   ],
+   "gap_cm": 0,
+   "optional": false,
+   "photo": "landmarks/B.jpg",
+   "photo_from": "261207_155404_01_01",
+   "photo_dist_m": 2.38
+  },
+  {
+   "id": "D",
+   "text": "Small white table (black case on it): corner nearest the round table. Skip if the table has moved.",
+   "laser": [
+    -0.32,
+    -0.64,
+    0.75
+   ],
+   "gap_cm": 3,
+   "optional": true,
+   "photo": "landmarks/D.jpg",
+   "photo_from": "261207_155738_07_01",
+   "photo_dist_m": 4.0
+  }
+ ]
+}

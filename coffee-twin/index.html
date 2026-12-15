@@ -701,8 +701,8 @@ function addStart(label, xmode, features) {
     .then(sx => { xrMode = xmode; return renderer.xr.setSession(sx); })
     .catch(e => { console.log('start failed', xmode, e); say(`Could not start ${label}: ${e.message || e}`); });
 }
-addStart('Remote (VR)', 'immersive-vr', ['local-floor', 'bounded-floor', 'hand-tracking']);
-addStart('On site (passthrough)', 'immersive-ar', ['local-floor', 'bounded-floor', 'hand-tracking', 'anchors']);
+addStart('Remote (VR)', 'immersive-vr', ['local-floor', 'hand-tracking']);
+addStart('On site (passthrough)', 'immersive-ar', ['local-floor', 'hand-tracking', 'anchors']);
 
 async function onSessionStart(xs) {
   startBox.style.display = 'none';
@@ -963,7 +963,7 @@ if (AS_APP && navigator.xr) {
   const ar = await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
   const m = ar ? 'immersive-ar' : 'immersive-vr';
   if (ar || await navigator.xr.isSessionSupported('immersive-vr').catch(() => false))
-    navigator.xr.requestSession(m, { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking', ...(ar ? ['anchors'] : [])] })
+    navigator.xr.requestSession(m, { optionalFeatures: ['local-floor', 'hand-tracking', ...(ar ? ['anchors'] : [])] })
       .then(sx => { xrMode = m; return renderer.xr.setSession(sx); }, e => { console.log('auto start failed', e); say('Press a start button.'); });
 }
 window.xr001 = Object.assign(window.xr001 || {}, { align, solveAlign, alignState: () => ({ ONSITE, pairs, alignSol, scanView, mode, li, alignStage, skipped }), _test: { startAlign, alignClick, alignDone, alignSkip, alignBack, LANDMARKS, lmLocal, setOnsite: v => { ONSITE = v; } }, twin, syncLogs, unsynced, exportLogs, deviceId, data, requests, jobHold, openRequest, byLabel, byId, select, answer, pickObject, nextQuestion, scene, camera, renderer, SESSION });   // for testing from the console
